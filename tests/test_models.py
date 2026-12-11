@@ -55,3 +55,21 @@ def test_training_step_runs():
     model = ARTTransformer(encoder=tiny_encoder(), lr=1e-3)
     trainer = L.Trainer(fast_dev_run=True, accelerator="cpu", logger=False, enable_progress_bar=False)
     trainer.fit(model, loader, loader)
+
+
+def test_dropout_active_during_training():
+    """HF models load in eval mode; the encoder must still be in train mode in training_step."""
+    seen = []
+
+    class Spy(ARTTransformer):
+        def training_step(self, b, i):
+            seen.append(self.encoder.training)
+            return super().training_step(b, i)
+
+    enc = tiny_encoder().eval()                     # like from_pretrained
+    data = [{k: v[i] for k, v in batch(8).items()} for i in range(8)]
+    loader = DataLoader(data, batch_size=4)
+    trainer = L.Trainer(max_epochs=1, accelerator="cpu", logger=False, enable_progress_bar=False,
+                        enable_checkpointing=False)
+    trainer.fit(Spy(encoder=enc), loader, loader)
+    assert seen and all(seen)

@@ -58,6 +58,10 @@ class ARTTransformer(L.LightningModule):
         super().__init__()
         self.save_hyperparameters(ignore=["encoder"])
         self.encoder = encoder if encoder is not None else build_encoder(model_name, init, dropout)
+        # Hugging Face returns models in eval mode (dropout off), and Lightning keeps the mode
+        # a module has at the start of training. Switch to train mode so dropout is active
+        # during training; Lightning still switches to eval mode for validation/test.
+        self.encoder.train()
         hidden = self.encoder.config.hidden_size
         self.dropout = nn.Dropout(self.encoder.config.hidden_dropout_prob)
         self.scorer = nn.Linear(hidden, 1)                    # one plausibility score per candidate
