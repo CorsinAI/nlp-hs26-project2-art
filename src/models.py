@@ -1,12 +1,12 @@
 """Architectures 1 and 2: the same Transformer encoder, randomly initialized or pretrained.
 
-Both use Hugging Face's `AutoModelForMultipleChoice`:
-    input (B, 2, L) -> flattened to (2B, L) -> encoder -> pooled first token (<s>/[CLS])
-    -> dropout -> Linear(hidden, 1) = one plausibility score per candidate -> (B, 2) logits.
+    input (B, 2, L) -> reshape to (2B, L) -> encoder -> vector of the first token <s>
+    (RoBERTa's [CLS]) -> dropout -> Linear(hidden, 1) = one score per candidate
+    -> reshape to (B, 2) logits.
 The SAME encoder and scorer are applied to both candidates (as the shared scorer in
 project 1), trained with CrossEntropyLoss over the two scores; prediction = argmax.
 
-init="pretrained": weights from the checkpoint (e.g. roberta-base); the scoring head is new.
+init="pretrained": weights from the checkpoint (e.g. roberta-base); the scorer is new.
 init="scratch":    AutoConfig of the SAME checkpoint (identical layers, hidden size, heads,
                    FFN size, vocabulary, dropout), but all weights randomly initialized.
 """
@@ -17,19 +17,24 @@ import lightning as L
 import torch
 import torch.nn as nn
 from torchmetrics import Accuracy
-from transformers import AutoConfig, AutoModelForMultipleChoice
+from transformers import AutoConfig, AutoModel, get_linear_schedule_with_warmup
 
 
 def build_encoder(model_name: str, init: str, dropout: float | None = None) -> nn.Module:
-    """Create the multiple-choice model. `dropout` overrides hidden + attention dropout."""
-    overrides = {}
+    """The Transformer encoder (without any task head).
+
+    pretrained: the pretrained weights of `model_name`.
+    scratch:    the same config (layers, hidden size, heads, vocabulary), random weights.
+    `dropout` (optional) overrides the hidden and attention dropout of the config.
+    """
+    config = AutoConfig.from_pretrained(model_name)
     if dropout is not None:
-        overrides = {"hidden_dropout_prob": dropout, "attention_probs_dropout_prob": dropout}
+        config.hidden_dropout_prob = dropout
+        config.attention_probs_dropout_prob = dropout
     if init == "pretrained":
-        return AutoModelForMultipleChoice.from_pretrained(model_name, **overrides)
+        return AutoModel.from_pretrained(model_name, config=config, add_pooling_layer=False)
     if init == "scratch":
-        config = AutoConfig.from_pretrained(model_name, **overrides)
-        return AutoModelForMultipleChoice.from_config(config)
+        return AutoModel.from_config(config, add_pooling_layer=False)
     raise ValueError(f"Unknown init {init!r}; choose 'pretrained' or 'scratch'")
 
 
@@ -40,7 +45,7 @@ class ARTTransformer(L.LightningModule):
         model_name: Hugging Face checkpoint whose config (and for init="pretrained" weights) is used.
         init: "pretrained" or "scratch".
         lr: peak learning rate of AdamW.
-        weight_decay: decoupled weight decay (not applied to biases and LayerNorm weights).
+        weight_decay: AdamW (decoupled) weight decay.
         warmup_ratio: share of the planned training steps with linear warmup; then linear decay to 0.
         dropout: None keeps the checkpoint's default (0.1).
         encoder: optional pre-built model (used by the unit tests with a tiny config).
@@ -52,7 +57,10 @@ class ARTTransformer(L.LightningModule):
                  dropout: float | None = None, encoder: nn.Module | None = None, **kwargs) -> None:
         super().__init__()
         self.save_hyperparameters(ignore=["encoder"])
-        self.model = encoder if encoder is not None else build_encoder(model_name, init, dropout)
+        self.encoder = encoder if encoder is not None else build_encoder(model_name, init, dropout)
+        hidden = self.encoder.config.hidden_size
+        self.dropout = nn.Dropout(self.encoder.config.hidden_dropout_prob)
+        self.scorer = nn.Linear(hidden, 1)                    # one plausibility score per candidate
         self.loss_fn = nn.CrossEntropyLoss()
         # task="multiclass" = micro accuracy (fraction correct); MulticlassAccuracy defaults to macro.
         self.train_acc = Accuracy(task="multiclass", num_classes=2)
@@ -60,8 +68,13 @@ class ARTTransformer(L.LightningModule):
         self.test_acc = Accuracy(task="multiclass", num_classes=2)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        out = self.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
-        return out.logits                                    # (B, 2), raw scores (no softmax)
+        B, C, L = batch["input_ids"].shape                   # C = 2 candidates
+        ids = batch["input_ids"].view(B * C, L)              # every candidate is its own sequence
+        mask = batch["attention_mask"].view(B * C, L)
+        hidden_states = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state  # (2B, L, H)
+        first_token = hidden_states[:, 0]                    # <s> vector summarises the sequence (2B, H)
+        scores = self.scorer(self.dropout(first_token))      # (2B, 1)
+        return scores.view(B, C)                             # (B, 2) logits, no softmax
 
     def _shared_step(self, batch):
         logits = self(batch)
@@ -91,25 +104,11 @@ class ARTTransformer(L.LightningModule):
         self.log("test_acc", self.test_acc, on_epoch=True, batch_size=bs)
 
     def configure_optimizers(self):
-        # Standard Transformer practice: no weight decay on biases and LayerNorm weights.
-        decay, no_decay = [], []
-        for name, p in self.named_parameters():
-            if not p.requires_grad:
-                continue
-            (no_decay if p.ndim == 1 or name.endswith(".bias") else decay).append(p)
-        optimizer = torch.optim.AdamW(
-            [{"params": decay, "weight_decay": self.hparams.weight_decay},
-             {"params": no_decay, "weight_decay": 0.0}], lr=self.hparams.lr)
-        # One cycle: linear warmup, then linear decay to 0 over the PLANNED steps (max_epochs).
-        # Warmup matters especially for the randomly initialized post-LN Transformer, which
-        # diverges with a large learning rate at the start.
-        total = max(1, int(self.trainer.estimated_stepping_batches))
-        warmup = max(1, int(self.hparams.warmup_ratio * total))
-
-        def factor(step: int) -> float:
-            if step < warmup:
-                return (step + 1) / warmup
-            return max(0.0, (total - step) / max(1, total - warmup))
-
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.hparams.lr,
+                                      weight_decay=self.hparams.weight_decay)
+        # Learning rate: linear warmup over the first 10% of the planned steps, then linear
+        # decay to 0. Warmup matters most for the randomly initialized Transformer.
+        total_steps = self.trainer.estimated_stepping_batches
+        scheduler = get_linear_schedule_with_warmup(optimizer, int(self.hparams.warmup_ratio * total_steps),
+                                                    total_steps)
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}

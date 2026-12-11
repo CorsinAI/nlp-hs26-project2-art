@@ -21,7 +21,7 @@ Three models:
 EXPECTATIONS.md              expected test accuracy per model, written before the experiments
 configs/sweep_*.yaml         W&B grid sweeps over the learning rate (architectures 1 and 2)
 src/data.py                  loading, candidate formatting, tokenization, dynamic padding
-src/models.py                LightningModule around AutoModelForMultipleChoice (pretrained or scratch)
+src/models.py                encoder (pretrained or scratch) + shared Linear scorer, LightningModule
 src/train.py                 finetuning entry point (standalone and W&B sweep agent)
 src/evaluate.py              one-time test evaluation of a chosen checkpoint, writes to W&B
 src/llm.py                   LLM prompting: validation grid of prompt variants, one-time test run
@@ -89,21 +89,21 @@ If the batch of 32 examples (64 candidates) does not fit into memory, use `--bat
 | Area | Decision | Justification |
 |---|---|---|
 | Model (1, 2) | `roberta-base`, both from the same config | A well-documented encoder that was only pretrained (MLM) and, to our knowledge, never finetuned on ART. Same config for 1 and 2 means the only difference is the pretrained weights. |
-| Scratch init | `AutoModelForMultipleChoice.from_config(AutoConfig.from_pretrained("roberta-base"))` | Same layers, hidden size, heads, FFN size, dropout and vocabulary; all weights random. |
+| Scratch init | `AutoModel.from_config(AutoConfig.from_pretrained("roberta-base"))` | Same layers, hidden size, heads, FFN size, dropout and vocabulary; all weights random. |
 | Tokenizer | roberta-base byte-level BPE (50,265 tokens) for both 1 and 2 | Identical inputs for both models. The tokenizer is not "knowledge": for model 1 all token embeddings are random. |
 | Preprocessing | Only whitespace normalisation | Subword tokenizer, no OOV. No lowercasing (cased model), no stopword/punctuation removal, no stemming or lemmatisation: the pretrained model saw natural text, and negations and function words decide many examples. |
 | Input format | One sequence per candidate: `<s> O1 H_i O2 </s>` (story order) | Plausibility of the hypothesis = coherence of the 3-sentence story, which an LM pretrained on continuous text can judge. Ablation `--input_format pair`: `<s> O1 O2 </s></s> H_i </s>` (Bhagavatula et al. 2020). |
 | Truncation | `max_length = 128` | Longer than any candidate (stories are ≤ 60 words, `python src/data.py` prints the BPE lengths), so effectively no truncation. |
 | Batching | Dynamic padding per batch, `attention_mask` 0 on padding, batch 32 examples = 64 candidates | No compute on padding; padding never attended to. Largest batch that fits comfortably on one GPU. |
-| Output | `<s>` vector → dropout → Linear(768, 1) = score per candidate → (B, 2) logits | Same scorer for both hypotheses (as in project 1): symmetric, cannot exploit position. |
+| Output | reshape (B, 2, L) → (2B, L), encoder, `<s>` vector → dropout → Linear(768, 1) = score per candidate → reshape to (B, 2) logits | Same scorer for both hypotheses (as in project 1): symmetric, cannot exploit position. |
 | Loss | CrossEntropy over the 2 scores, label 1/2 → index 0/1 | "Which of the two is more plausible" is a 2-way softmax. |
-| Optimizer | AdamW, weight decay 0.01 (not on biases/LayerNorm), gradient clipping 1.0 | Standard for Transformers; clipping protects the random-init model from early exploding gradients. |
-| LR schedule | Linear warmup over 10% of the planned steps, then linear decay to 0 | One-cycle schedule recommended for Transformers. Warmup is essential for training post-LN Transformers from scratch. |
+| Optimizer | AdamW, weight decay 0.01, gradient clipping 1.0 | Standard for Transformers; clipping protects the random-init model from early exploding gradients. |
+| LR schedule | `get_linear_schedule_with_warmup`: linear warmup over 10% of the planned steps, then linear decay to 0 | One-cycle schedule recommended for Transformers. Warmup is essential for training post-LN Transformers from scratch. |
 | Learning rate | Exponential grid: pretrained {1e-4, 1e-4.5, 1e-5, 1e-5.5}, scratch {1e-3, 1e-3.5, 1e-4, 1e-4.5} | Most important hyperparameter. Finetuning needs small LRs (else catastrophic forgetting), training from scratch larger ones. |
 | Other hyperparameters | Kept at the checkpoint defaults (dropout 0.1), batch 32 | Limited budget goes into the LR and into seeds rather than a big grid. |
-| Epochs / early stopping | Pretrained: max 10, patience 3. Scratch: max 40, patience 5 (on `val_loss`) | Finetuning converges in a few epochs; from scratch needs many more. |
+| Epochs / early stopping | Pretrained: max 10, patience 3. Scratch: max 20, patience 4 (on `val_loss`) | Finetuning converges in a few epochs; from scratch needs many more. |
 | Checkpointing | Best `val_loss` only, weights only (`save_top_k=1`) | ~0.5 GB per run; runs are never resumed. |
-| Precision | bf16 mixed precision if the GPU supports it, else fp16 mixed | ~2× faster, half the activation memory, no accuracy loss for finetuning. |
+| Precision | bf16 mixed precision if the GPU supports it, else fp32 | ~2× faster, half the activation memory, no accuracy loss for finetuning. |
 | Seeds | Best config per architecture re-run with seeds 42, 43, 44 | Shows whether differences are larger than seed noise. |
 | LLM | `Qwen/Qwen3-8B`, thinking mode off, bf16 (optional 4-bit NF4) | Open weights, ≥ 8B, strong instruction following, runs on one GPU. |
 | LLM output | Score instead of generate: softmax over the next-token logits of "1" and "2" | No parsing errors or invalid answers; gives probabilities, so we can report a loss like for the finetuned models. |

@@ -26,7 +26,7 @@ from models import ARTTransformer
 
 DEFAULTS = {  # init -> (max_epochs, patience)
     "pretrained": (10, 3),
-    "scratch": (40, 5),
+    "scratch": (20, 4),
 }
 
 
@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--max_epochs", type=int, default=None)
     p.add_argument("--patience", type=int, default=None, help="early stopping on val_loss")
-    p.add_argument("--precision", default="auto", help="auto: bf16-mixed if supported, else 16-mixed on GPU, 32 on CPU")
+    p.add_argument("--precision", default="auto", help="auto: bf16-mixed if the GPU supports it, else 32-true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num_workers", type=int, default=2)
     p.add_argument("--subset", type=int, default=None, help="first N train/val examples (smoke tests)")
@@ -65,11 +65,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_precision(precision: str) -> str:
+    """auto: bf16 mixed precision on GPUs that support it (faster, half the memory), else fp32."""
     if precision != "auto":
         return precision
-    if torch.cuda.is_available():
-        return "bf16-mixed" if torch.cuda.is_bf16_supported() else "16-mixed"
-    return "32-true"
+    return "bf16-mixed" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "32-true"
 
 
 def format_lr(lr: float) -> str:
@@ -143,9 +142,9 @@ def main(argv: list[str] | None = None) -> None:
     precision = resolve_precision(args.precision)
     run.config.update({"run_name": run_name, "trainable_params": n_params, "n_train": len(train_split),
                        "n_val": len(val_split), "precision_used": precision,
-                       "num_layers": model.model.config.num_hidden_layers,
-                       "hidden_size": model.model.config.hidden_size,
-                       "num_heads": model.model.config.num_attention_heads}, allow_val_change=True)
+                       "num_layers": model.encoder.config.num_hidden_layers,
+                       "hidden_size": model.encoder.config.hidden_size,
+                       "num_heads": model.encoder.config.num_attention_heads}, allow_val_change=True)
     print(f"Trainable parameters: {n_params:,} | precision {precision}")
 
     logger = WandbLogger(experiment=run, log_model=False)
