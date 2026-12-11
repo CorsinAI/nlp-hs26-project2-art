@@ -1,0 +1,16 @@
+torch>=2.2
+transformers>=4.56
+lightning>=2.2
+torchmetrics>=1.3
+wandb>=0.19
+datasets>=2.18
+accelerate>=0.30
+sentencepiece
+protobuf
+bitsandbytes; platform_system == "Linux"   # only for --load_in_4bit
+numpy
+pandas
+matplotlib
+pyyaml
+pytest
+jupyter

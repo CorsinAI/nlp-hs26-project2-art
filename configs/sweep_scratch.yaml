@@ -1,0 +1,14 @@
+# Architecture 1: roberta-base architecture, randomly initialized (same layers/hidden size/heads
+# as architecture 2). Needs larger learning rates than finetuning: 1e-3, 1e-3.5, 1e-4, 1e-4.5 -> 4 runs.
+#   python scripts/create_sweep.py configs/sweep_scratch.yaml   then   wandb agent <printed id>
+project: nlp-hs26-project2
+program: src/train.py
+method: grid
+metric:
+  name: val_loss
+  goal: minimize
+parameters:
+  init:
+    value: scratch
+  lr:
+    values: [0.001, 0.000316, 0.0001, 0.0000316]

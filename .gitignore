@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
+checkpoints/
+wandb/
+lightning_logs/
+*.log
