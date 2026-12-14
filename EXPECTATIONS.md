@@ -14,7 +14,7 @@ ART needs world knowledge.
 The Pretraining is now providing what we are lacking the most, which is the world knowledge.
 This should have a noticable impact on the testing accuracy. 
 
-## 3. Qwen3-8B, prompted: expected test accuracy 78%
+## 3. Qwen3-8B, prompted: expected test accuracy 80%
 
 Since LLMs are stronger at commonsense multiple choice and with some examples + debiasing we should be beating the 65% handily. 
 Maybe the score will be improbably high since ART is opensource and used for training tough we dont know for sure.
